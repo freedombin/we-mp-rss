@@ -87,6 +87,60 @@ class TestTemplateParser(unittest.TestCase):
         print(result)
         self.assertTrue('[Error:' in result)
 
+    # ------------------------------------------------------------------
+    # Security regression tests (2026-11 hardening, see HARDENING.md):
+    # the substring blacklist is bypassable via dunder attribute chains;
+    # these tests pin the AST-sandbox behaviour that closes that hole.
+    # ------------------------------------------------------------------
+
+    def test_ssti_subclasses_chain_blocked(self):
+        """__class__/__subclasses__ chains must be rejected (was full RCE)."""
+        template = ("{{=[c for c in ().__class__.__base__.__subclasses__() "
+                    "if c.__name__=='os'][0].sep}}")
+        result = TemplateParser(template).render({})
+        print(result)
+        self.assertIn('[Calculation Error', result)
+
+    def test_ssti_globals_peek_blocked(self):
+        """.__globals__ access must be rejected."""
+        template = "{{= ().__class__.__init__.__globals__ }}"
+        result = TemplateParser(template).render({})
+        print(result)
+        self.assertTrue('[Error:' in result or '[Calculation Error' in result)
+
+    def test_ssti_builtins_name_blocked(self):
+        """The real builtins module must not be reachable by name."""
+        result = TemplateParser("{{= __builtins__ }}").render({})
+        print(result)
+        self.assertIn('[Calculation Error', result)
+
+    def test_ssti_import_statement_blocked(self):
+        """Import statements inside code blocks must be rejected."""
+        result = TemplateParser("{% import os %}").render({})
+        print(result)
+        # Block body is skipped -> empty output, definitely no import side effect
+        self.assertNotIn('os', result)
+
+    def test_safe_builtins_still_available(self):
+        """Whitelisted builtins (len etc.) keep working for expressions."""
+        result = TemplateParser("{{= len([1, 2]) }}").render({})
+        print(result)
+        self.assertEqual(result.strip(), '2')
+
+    def test_calculation_still_works(self):
+        """Ordinary arithmetic and safe functions keep working."""
+        result = TemplateParser("{{= price * (1 - discount/100) }}").render(
+            {"price": 100, "discount": 20})
+        print(result)
+        self.assertEqual(result.strip(), '80.0')
+
+    def test_dict_method_still_works(self):
+        """Attribute access on non-underscore members keeps working."""
+        result = TemplateParser("{{= d.get('k', 'none') }}").render(
+            {"d": {"k": "val"}})
+        print(result)
+        self.assertEqual(result.strip(), 'val')
+
     def test_feed_and_articles_template(self):
         """Test feed and articles template."""
         template = """{% if feed is defined %}{

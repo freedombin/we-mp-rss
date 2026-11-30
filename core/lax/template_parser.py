@@ -1,6 +1,80 @@
 import re
 import os
+import ast
 from typing import Any, Dict, List, Union
+
+# ---------------------------------------------------------------------------
+# Security hardening (2026-11): AST whitelist validation for template
+# expressions. The previous protection was a substring blacklist
+# (_is_safe_expression) which is trivially bypassed, e.g. via
+# ().__class__.__base__.__subclasses__() reaching the os module (full RCE,
+# one step away from arbitrary command execution). This validator rejects:
+#   * any attribute access whose name starts with '_'  (__class__,
+#     __globals__, __subclasses__, ...)
+#   * any name lookup starting with '__' (except the engine's own __result__)
+#   * every AST node type outside the whitelist below (imports, lambdas,
+#     comprehensions are allowed, function/class definitions are not, ...)
+# eval/exec additionally run with an EMPTY real-builtin set: only the
+# safe functions from _get_safe_globals are reachable.
+# ---------------------------------------------------------------------------
+
+_ALLOWED_EXPR_NODES = (
+    # expressions
+    ast.Expression, ast.Constant, ast.Name, ast.Load, ast.Store,
+    ast.BoolOp, ast.And, ast.Or, ast.Not,
+    ast.UnaryOp, ast.USub, ast.UAdd, ast.Invert,
+    ast.BinOp, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod,
+    ast.Pow, ast.MatMult,
+    ast.Compare, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
+    ast.Is, ast.IsNot, ast.In, ast.NotIn,
+    ast.IfExp,
+    ast.Call, ast.keyword,
+    ast.Attribute, ast.Subscript, ast.Slice, ast.Index, ast.ExtSlice,
+    ast.List, ast.Tuple, ast.Dict, ast.Set,
+    ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp,
+    ast.comprehension,
+    ast.JoinedStr, ast.FormattedValue,
+)
+
+_ALLOWED_STMT_NODES = (
+    # statements (multi-line {% code %} blocks)
+    ast.Module, ast.Assign, ast.AugAssign, ast.Expr, ast.Delete,
+    ast.If, ast.For, ast.While,
+    ast.Pass, ast.Break, ast.Continue,
+)
+
+_ALLOWED_NODES = _ALLOWED_EXPR_NODES + _ALLOWED_STMT_NODES
+
+
+def _check_ast_node(node: ast.AST) -> bool:
+    """Recursively verify that a parsed node tree stays inside the sandbox."""
+    if isinstance(node, ast.Attribute):
+        if node.attr.startswith('_'):
+            return False
+    elif isinstance(node, ast.Name):
+        if node.id.startswith('__') and node.id != '__result__':
+            return False
+    if not isinstance(node, _ALLOWED_NODES):
+        return False
+    for child in ast.iter_child_nodes(node):
+        if not _check_ast_node(child):
+            return False
+    return True
+
+
+def validate_expression_ast(source: str, mode: str = 'eval') -> None:
+    """Parse *source* and reject anything outside the whitelisted AST subset.
+
+    Raises SyntaxError for unparsable input and ValueError for sandbox
+    violations, so both cases surface as template errors upstream.
+    """
+    tree = ast.parse(source, mode=mode)  # may raise SyntaxError
+    if not _check_ast_node(tree):
+        raise ValueError(
+            f"Unsafe template expression rejected by AST sandbox: {source[:80]!r}"
+        )
+
+
 # """
 # 模板引擎使用示例
 
@@ -852,6 +926,27 @@ class TemplateParser:
             'json_encode': safe_json_encode,
             'json_decode': safe_json_decode,
         }
+        # Additional benign builtins commonly used in templates. The real
+        # builtins module is NOT reachable: '__builtins__' is explicitly set
+        # to an empty dict, otherwise eval()/exec() would auto-insert a
+        # reference to the full builtins module into the globals mapping.
+        safe_builtins.update({
+            'sorted': sorted,
+            'reversed': reversed,
+            'enumerate': enumerate,
+            'zip': zip,
+            'map': map,
+            'filter': filter,
+            'any': any,
+            'all': all,
+            'set': set,
+            'frozenset': frozenset,
+            'isinstance': isinstance,
+            'repr': repr,
+            'ord': ord,
+            'chr': chr,
+        })
+        safe_builtins['__builtins__'] = {}
         return safe_builtins
 
     def _is_safe_expression(self, expr: str) -> bool:
@@ -864,6 +959,22 @@ class TemplateParser:
         ]
         expr_lower = expr.lower()
         return not any(keyword in expr_lower for keyword in forbidden)
+
+    def _safe_eval(self, expr: str, eval_globals: Dict[str, Any],
+                   local_vars: Dict[str, Any]) -> Any:
+        """eval() wrapper: validate the AST against the whitelist first."""
+        expr = expr.strip()  # leading whitespace breaks ast.parse(mode='eval')
+        validate_expression_ast(expr, mode='eval')
+        return eval(expr, eval_globals, local_vars)
+
+    def _safe_exec(self, code_str: str, eval_globals: Dict[str, Any],
+                   local_vars: Dict[str, Any]) -> None:
+        """exec() wrapper: validate the AST against the whitelist first."""
+        import textwrap
+        code_str = textwrap.dedent(code_str).strip()
+        validate_expression_ast(code_str, mode='exec')
+        code = compile(code_str, '<string>', 'exec')
+        exec(code, eval_globals, local_vars)
 
     def _evaluate_condition(self, condition: str, context: Dict[str, Any]) -> tuple:
         """
@@ -907,9 +1018,9 @@ class TemplateParser:
             
             # Handle multi-line code blocks
             if '\n' in condition.strip():
-                # Compile and execute the code block in restricted environment
-                code = compile(condition, '<string>', 'exec')
-                exec(code, eval_globals, local_vars)
+                # Validate against the AST whitelist, then execute in the
+                # restricted environment (empty real builtins).
+                self._safe_exec(condition, eval_globals, local_vars)
                 # The last expression's value should be in __result__
                 result = bool(local_vars.get('__result__', False))
                 # Return result and updated context (excluding special vars)
@@ -932,7 +1043,7 @@ class TemplateParser:
             
             # Handle function calls with = prefix
             if condition.startswith('='):
-                result = bool(eval(condition[1:], eval_globals, local_vars))
+                result = bool(self._safe_eval(condition[1:], eval_globals, local_vars))
                 return result, local_vars
             
             # Handle nested attribute access (e.g. user.is_admin)
@@ -959,7 +1070,7 @@ class TemplateParser:
                 return bool(value), local_vars
                 
             # Evaluate other expressions
-            result = bool(eval(condition, eval_globals, local_vars))
+            result = bool(self._safe_eval(condition, eval_globals, local_vars))
             return result, local_vars
             
         except Exception:
@@ -1030,7 +1141,7 @@ class TemplateParser:
                 raise ValueError("Potentially dangerous expression detected")
             
             safe_globals = self._get_safe_globals()
-            return eval(iterable, safe_globals, context)
+            return self._safe_eval(iterable, safe_globals, context)
         except Exception:
             return []
             
@@ -1100,7 +1211,7 @@ class TemplateParser:
                     })
                     eval_globals = {**safe_globals, **self.custom_functions}
                     
-                    value = eval(value_expr, eval_globals, context)
+                    value = self._safe_eval(value_expr, eval_globals, context)
                     
                     # Store in context for future use
                     context[var_name] = value
@@ -1134,7 +1245,7 @@ class TemplateParser:
                     })
                     eval_globals = {**safe_globals, **self.custom_functions}
                     
-                    value = eval(value_expr, eval_globals, context)
+                    value = self._safe_eval(value_expr, eval_globals, context)
                     
                     # Create a new context with the local variable
                     # In let expressions, the variable is available within the current evaluation scope
@@ -1161,7 +1272,7 @@ class TemplateParser:
         eval_globals = {**safe_globals, **self.custom_functions}
         
         try:
-            return eval(expr, eval_globals, context)
+            return self._safe_eval(expr, eval_globals, context)
         except Exception as e:
             return f"[Calculation Error: {str(e)}]"
 
