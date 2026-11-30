@@ -14,7 +14,16 @@ import os
 from core.print import print_info, print_error
 def init_user(_db: Db):
     try:
-      username,password=os.getenv("USERNAME", "admin"),os.getenv("PASSWORD", "admin@123")
+      username = os.getenv("USERNAME", "admin")
+      # Security hardening: never fall back to a hardcoded default password.
+      # If PASSWORD is not provided a random one is generated and printed
+      # once at first startup (see HARDENING.md). Set USERNAME/PASSWORD via
+      # environment variables (docker compose / .env) for predictable logins.
+      password = os.getenv("PASSWORD", "")
+      if not password:
+          import uuid
+          password = uuid.uuid4().hex[:16]
+          print_error("未设置 PASSWORD 环境变量，已生成随机初始密码（仅本次首次创建用户时生效）")
       session=_db.get_session()
       
       # 检查用户是否已存在
@@ -37,7 +46,7 @@ def init_user(_db: Db):
               is_active=True,
           ))
           session.commit()
-          print_info(f"初始化用户成功,请使用以下凭据登录：{username}")
+          print_info(f"初始化用户成功,请使用以下凭据登录：{username} / {password}")
     except Exception as e:
         # print_error(f"Init error: {str(e)}")
         pass

@@ -1,0 +1,85 @@
+# Hardened deployment profile for we-mp-rss (2026-11 security hardening fork).
+#
+# Differences from compose/docker-compose-sqlite.yaml:
+#   * LAN-ONLY binding      - ports bound to the NAS LAN IP (not 0.0.0.0); the
+#                             service is never exposed to the public internet.
+#   * No default password   - set USERNAME/PASSWORD explicitly (random initial
+#                             password is printed once if left empty).
+#   * Container hardening   - no-new-privileges, all Linux capabilities dropped,
+#                             /tmp mounted noexec (kills the drop-point used by
+#                             the miner reported in upstream issue #485),
+#                             healthcheck, log rotation.
+#   * Webhook notifications - commented Feishu/DingTalk env blocks ready to fill.
+#
+# Usage (on the NAS, with docker compose v2):
+#   LAN_IP=<nas-lan-ip> docker compose -f compose/docker-compose-hardened.yaml up -d
+# Or hard-code the IP below and drop the variable.
+
+version: '3.9'
+
+services:
+  we-mp-rss:
+    # Build the hardened image from this fork's source instead of pulling the
+    # upstream :latest (whose base-image chain you cannot verify):
+    #   docker compose -f compose/docker-compose-hardened.yaml up -d --build
+    # If you keep image:, pin the exact digest you audited, never :latest.
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: we-mp-rss:hardened
+    container_name: we-mp-rss
+    restart: unless-stopped
+
+    # LAN-only: bind the web UI to the NAS LAN address. Nothing answers on the
+    # WAN side even if the port forwarding rules are misconfigured.
+    # Use ${LAN_IP:-127.0.0.1} so a bare `docker compose up` stays localhost.
+    ports:
+      - "${LAN_IP:-127.0.0.1}:8001:8001"
+
+    environment:
+      - DB=sqlite:///data/we_mp_rss.db
+      # CHANGE THESE. If PASSWORD is empty the app prints a random one once.
+      - USERNAME=${WEBAPI_USERNAME:-admin}
+      - PASSWORD=${WEBAPI_PASSWORD:?Set WEBAPI_PASSWORD in .env or the shell}
+      - TZ=${TZ:-Asia/Shanghai}
+
+      # ---- notification webhooks (fill ONE block, then restart) ----
+      # Feishu (飞书): custom bot webhook URL from the group chat settings.
+      # - FEISHU_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/xxxx
+      # - FEISHU_WEBHOOK_SECRET=xxxx            # if signature verification is on
+      # DingTalk (钉钉): custom robot webhook + secret (sign mode).
+      # - DINGTALK_WEBHOOK_URL=https://oapi.dingtalk.com/robot/send?access_token=xxxx
+      # - DINGTALK_WEBHOOK_SECRET=SECxxxx       # required for signed robots
+
+      # ---- high-risk features stay OFF unless you turn them on in the UI ----
+      # safe.enable_custom_rss_template / safe.enable_web_updater are opt-in
+      # admin settings upstream (commit 597de98); keep them disabled in the UI.
+
+    volumes:
+      - ../data:/app/data
+
+    # --- container hardening ---
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      # noexec /tmp: the #485 miner lived in /tmp/hash. Chromium may use /tmp
+      # for temp profiles; if browser automation misbehaves, remove "noexec"
+      # (keep size limit) and re-test.
+      - /tmp:rw,noexec,nosuid,size=512m
+    read_only: false          # set true + extra tmpfs for /app/static if desired
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request;urllib.request.urlopen('http://127.0.0.1:8001/',timeout=5)\" || exit 1"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+
+networks:
+  we-mp-rss:
