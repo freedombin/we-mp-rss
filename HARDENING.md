@@ -50,7 +50,16 @@ Redis 写公钥）。上游维护者关闭了 issue 但未公开根因调查。
 ## 部署（内网 NAS）
 
 ```bash
-# 在本仓库根目录：
+# 方式 A（推荐）：使用 GitHub Actions 自动构建的 GHCR 镜像
+#   （.github/workflows/docker-hardened.yml，push 到 main 自动构建）
+docker pull ghcr.io/freedombin/we-mp-rss:hardened
+LAN_IP=<NAS内网IP> WEBAPI_PASSWORD=<强密码> \
+  docker compose -f compose/docker-compose-hardened.yaml up -d
+# 国内拉不动 ghcr 时可用镜像加速前缀，例如：
+#   docker pull docker.1ms.run/ghcr.io/freedombin/we-mp-rss:hardened
+#   docker tag  docker.1ms.run/ghcr.io/freedombin/we-mp-rss:hardened ghcr.io/freedombin/we-mp-rss:hardened
+
+# 方式 B：在 NAS 上从源码构建
 LAN_IP=<NAS内网IP> WEBAPI_PASSWORD=<强密码> \
   docker compose -f compose/docker-compose-hardened.yaml up -d --build
 

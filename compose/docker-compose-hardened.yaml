@@ -19,14 +19,14 @@ version: '3.9'
 
 services:
   we-mp-rss:
-    # Build the hardened image from this fork's source instead of pulling the
-    # upstream :latest (whose base-image chain you cannot verify):
-    #   docker compose -f compose/docker-compose-hardened.yaml up -d --build
-    # If you keep image:, pin the exact digest you audited, never :latest.
+    # Prefer the GHCR image built from this fork by .github/workflows/docker-hardened.yml
+    # (docker pull ghcr.io/freedombin/we-mp-rss:hardened). The build block below stays
+    # for local/dev builds: `docker compose -f compose/docker-compose-hardened.yaml up -d --build`.
+    # If you switch back to a registry image, pin the exact digest you audited.
     build:
       context: ..
       dockerfile: Dockerfile
-    image: we-mp-rss:hardened
+    image: ghcr.io/freedombin/we-mp-rss:hardened
     container_name: we-mp-rss
     restart: unless-stopped
 
