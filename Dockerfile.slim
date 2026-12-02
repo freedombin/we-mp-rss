@@ -7,9 +7,15 @@
 #
 # v2: split the giant /app layer (~575MB) into independent pull-friendly
 # layers so flaky transfers can bank progress layer by layer:
-#   - playwright browsers -> /opt/pw-browsers in builder (~170MB layer)
-#   - venv stripped of __pycache__ and moved to /opt/venv (~250MB layer)
+#   - playwright browsers -> /opt/pw-browsers (~170MB layer, matches the
+#     PLAYWRIGHT_BROWSERS_PATH baked into /app/environment.sh by install.sh)
+#   - venv stripped of __pycache__/pip and parked at /opt/venv-real
+#     (~250MB layer), symlinked to /app/env_<uname -m> which is the path
+#     start.sh resolves via PLANT_PATH + uname -m
 #   - python interpreter stays its own layer (~113MB)
+#
+# NOTE: install.sh creates its venv at "${PLANT_PATH}_${uname -m}"
+# (i.e. /app/env_x86_64), never at $PLANT_PATH itself.
 
 FROM ghcr.io/rachelos/base-mini:latest AS builder
 
@@ -26,16 +32,13 @@ ENV PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
 WORKDIR /app
 COPY requirements.txt install.sh ./
 RUN chmod +x install.sh && ./install.sh \
-    # park the playwright browsers outside the venv for a separate layer
-    && mkdir -p /opt/pw-browsers \
-    && if [ -d /app/env/driver/_x86_64 ]; then mv /app/env/driver/_x86_64 /opt/pw-browsers; fi \
-    # move the venv out of /app so the code layer stays tiny
-    && mv /app/env /opt/venv \
-    # strip bytecode caches and the venv's own pip tooling
+    && venv_dir="$(ls -d /app/env_* 2>/dev/null | head -n1)" \
+    && [ -n "$venv_dir" ] \
+    && mv "$venv_dir" /opt/venv \
     && find /opt/venv -type d -name '__pycache__' -prune -exec rm -rf {} + \
     && find /opt/venv -name '*.pyc' -delete \
-    && rm -rf /opt/venv/lib/python3*/site-packages/pip* \
-    && rm -rf /opt/venv/share
+    && rm -rf /opt/venv/lib/python3*/site-packages/pip* /opt/venv/share \
+    && mkdir -p /opt/pw-browsers
 
 FROM ubuntu:22.04
 
@@ -45,7 +48,7 @@ ENV TZ=Asia/Shanghai \
     BROWSER_TYPE=chromium \
     HEADLESS=true \
     PLANT_PATH=/app/env \
-    PLAYWRIGHT_BROWSERS_PATH=/app/env/driver/_x86_64 \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers \
     WEREAD_LIC_PATH=/app/data/wx.lic \
     WEREAD_PROFILE_DIR=/app/data/weread-chrome-profile \
     PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
@@ -59,9 +62,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Python interpreter, stripped venv, playwright browsers - each its own layer
 COPY --from=builder /usr/local /usr/local
-COPY --from=builder /opt/venv /app/env
-COPY --from=builder /opt/pw-browsers /app/env/driver/_x86_64
+COPY --from=builder /opt/venv /opt/venv-real
+COPY --from=builder /opt/pw-browsers /opt/pw-browsers
 COPY --from=builder /app /app
+
+# start.sh resolves the venv as "${PLANT_PATH}_${uname -m}"
+RUN ln -s /opt/venv-real "/app/env_$(uname -m)"
 
 WORKDIR /app
 COPY . .
