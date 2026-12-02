@@ -1,0 +1,54 @@
+# Slim hardened image: same audited source as Dockerfile, but chromium-only
+# (no webkit, no Xvfb/X11 stack, no build toolchain in the runtime layer).
+# ~2GB -> ~0.9GB uncompressed, so the NAS can pull it inside its flaky
+# international-transfer window. PDF export stays unavailable in this
+# variant (upstream disabled LibreOffice anyway); RSS/md/docx export,
+# webhooks and article fetching are unaffected.
+
+FROM ghcr.io/rachelos/base-mini:latest AS builder
+
+ENV PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
+    INSTALL=True \
+    BROWSER_TYPE=chromium \
+    HEADLESS=true \
+    PLANT_PATH=/app/env \
+    PLAYWRIGHT_BROWSERS_PATH=/app/env/driver/_x86_64 \
+    WEREAD_LIC_PATH=/app/data/wx.lic \
+    WEREAD_PROFILE_DIR=/app/data/weread-chrome-profile \
+    DEBIAN_FRONTEND=noninteractive
+
+WORKDIR /app
+COPY requirements.txt install.sh ./
+RUN chmod +x install.sh && ./install.sh
+
+FROM ubuntu:22.04
+
+ENV TZ=Asia/Shanghai \
+    DEBIAN_FRONTEND=noninteractive \
+    INSTALL=False \
+    BROWSER_TYPE=chromium \
+    HEADLESS=true \
+    PLANT_PATH=/app/env \
+    PLAYWRIGHT_BROWSERS_PATH=/app/env/driver/_x86_64 \
+    WEREAD_LIC_PATH=/app/data/wx.lic \
+    WEREAD_PROFILE_DIR=/app/data/weread-chrome-profile \
+    PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash ca-certificates tzdata procps fonts-noto-cjk \
+    libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
+    libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
+    libgbm1 libasound2 libpango-1.0-0 libcairo2 libatspi2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Python 3.13 + venv + playwright chromium from the builder stage
+COPY --from=builder /usr/local /usr/local
+COPY --from=builder /app /app
+
+WORKDIR /app
+COPY . .
+COPY config.example.yaml /app/config.yaml
+RUN chmod +x /app/start.sh
+
+EXPOSE 8001
+CMD ["/app/start.sh"]
