@@ -1,9 +1,15 @@
-# Slim hardened image: same audited source as Dockerfile, but chromium-only
+# Slim hardened image v2: same audited source as Dockerfile, but chromium-only
 # (no webkit, no Xvfb/X11 stack, no build toolchain in the runtime layer).
 # ~2GB -> ~0.9GB uncompressed, so the NAS can pull it inside its flaky
 # international-transfer window. PDF export stays unavailable in this
 # variant (upstream disabled LibreOffice anyway); RSS/md/docx export,
 # webhooks and article fetching are unaffected.
+#
+# v2: split the giant /app layer (~575MB) into independent pull-friendly
+# layers so flaky transfers can bank progress layer by layer:
+#   - playwright browsers -> /opt/pw-browsers in builder (~170MB layer)
+#   - venv stripped of __pycache__ and moved to /opt/venv (~250MB layer)
+#   - python interpreter stays its own layer (~113MB)
 
 FROM ghcr.io/rachelos/base-mini:latest AS builder
 
@@ -12,14 +18,24 @@ ENV PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
     BROWSER_TYPE=chromium \
     HEADLESS=true \
     PLANT_PATH=/app/env \
-    PLAYWRIGHT_BROWSERS_PATH=/app/env/driver/_x86_64 \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers \
     WEREAD_LIC_PATH=/app/data/wx.lic \
     WEREAD_PROFILE_DIR=/app/data/weread-chrome-profile \
     DEBIAN_FRONTEND=noninteractive
 
 WORKDIR /app
 COPY requirements.txt install.sh ./
-RUN chmod +x install.sh && ./install.sh
+RUN chmod +x install.sh && ./install.sh \
+    # park the playwright browsers outside the venv for a separate layer
+    && mkdir -p /opt/pw-browsers \
+    && if [ -d /app/env/driver/_x86_64 ]; then mv /app/env/driver/_x86_64 /opt/pw-browsers; fi \
+    # move the venv out of /app so the code layer stays tiny
+    && mv /app/env /opt/venv \
+    # strip bytecode caches and the venv's own pip tooling
+    && find /opt/venv -type d -name '__pycache__' -prune -exec rm -rf {} + \
+    && find /opt/venv -name '*.pyc' -delete \
+    && rm -rf /opt/venv/lib/python3*/site-packages/pip* \
+    && rm -rf /opt/venv/share
 
 FROM ubuntu:22.04
 
@@ -41,8 +57,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgbm1 libasound2 libpango-1.0-0 libcairo2 libatspi2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
-# Python 3.13 + venv + playwright chromium from the builder stage
+# Python interpreter, stripped venv, playwright browsers - each its own layer
 COPY --from=builder /usr/local /usr/local
+COPY --from=builder /opt/venv /app/env
+COPY --from=builder /opt/pw-browsers /app/env/driver/_x86_64
 COPY --from=builder /app /app
 
 WORKDIR /app
