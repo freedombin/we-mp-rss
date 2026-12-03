@@ -112,3 +112,7 @@ git fetch upstream && git merge upstream/main   # 冲突集中在 template_parse
 - 登录本身依赖上游实现（限速、JWT、AK/SK）。
 - Chromium/Playwright 攻击面：解析恶意文章 HTML 理论上可攻击浏览器内核——`cap_drop: ALL`
   与 noexec tmpfs 已显著降低容器内权限，但无法消除。
+
+## 相关文档
+
+- [精简镜像与分层拉取（NAS 友好版）](docs/slim-image.md)——弱网 NAS 拉不动 2GB 镜像时的裁剪与分层方案

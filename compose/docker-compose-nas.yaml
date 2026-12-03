@@ -1,0 +1,50 @@
+# NAS / 弱网部署示例（digest pin 版）
+#
+# 与 compose/docker-compose-hardened.yaml 的区别：
+#   - 直接拉取 GHCR 上的 hardened-slim 成品镜像（digest pin，不本地构建）
+#   - 端口绑定到 NAS 内网 IP（不暴露公网）
+#
+# 用法：
+#   export WEBAPI_PASSWORD='强密码'      # 必填
+#   export NAS_LAN_IP=192.168.31.x      # 可选，缺省绑 127.0.0.1
+#   export NAS_DATA_DIR=/volume1/dockerData/we-mp-rss/data  # 可选
+#   docker compose -f compose/docker-compose-nas.yaml up -d
+#
+# 精简镜像说明（为何只有 chromium、为何这样分层）见 docs/slim-image.md。
+# 更新镜像：把 image 的 digest 换成 hardened-slim tag 的最新 digest 后重新 up。
+
+services:
+  we-mp-rss:
+    image: ghcr.io/freedombin/we-mp-rss@sha256:190f99e26f4143bb7b3565f471ad1c5beac66d12ed6b7a210a853e2d87b60cf6
+    container_name: we-mp-rss
+    restart: unless-stopped
+    ports:
+      - "${NAS_LAN_IP:-127.0.0.1}:8001:8001"
+    environment:
+      USERNAME: ${WEBAPI_USERNAME:-admin}
+      PASSWORD: ${WEBAPI_PASSWORD:?set WEBAPI_PASSWORD}
+      TZ: ${TZ:-Asia/Shanghai}
+      # 推送（可选，也可部署后在 Web UI 配置）：
+      # FEISHU_WEBHOOK_URL: https://open.feishu.cn/open-apis/bot/v2/hook/xxx
+      # FEISHU_WEBHOOK_SECRET: xxx
+      # DINGTALK_WEBHOOK_URL: https://oapi.dingtalk.com/robot/send?access_token=xxx
+      # DINGTALK_WEBHOOK_SECRET: xxx
+    volumes:
+      - ${NAS_DATA_DIR:-./data}:/app/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=512m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/', timeout=5)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
